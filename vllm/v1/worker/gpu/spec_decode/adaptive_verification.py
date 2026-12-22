@@ -2,8 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Adaptive verification for DSpark speculative decoding."""
 
+from bisect import bisect_left
 from collections import defaultdict
 from collections.abc import Iterable, Iterator
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -11,13 +13,14 @@ import torch
 
 import vllm.envs as envs
 from vllm.config.compilation import CUDAGraphMode
-from vllm.distributed.parallel_state import get_tp_group
+from vllm.distributed.parallel_state import get_dp_group, get_tp_group
 from vllm.logger import init_logger
 from vllm.triton_utils import tl, triton
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backend import AttentionCGSupport
 from vllm.v1.utils import CpuGpuBuffer
+from vllm.v1.worker.dp_utils import should_skip_dp_coordination
 from vllm.v1.worker.gpu.async_utils import StepTimingSample, new_d2h_stream, stream
 from vllm.v1.worker.gpu.attn_utils import (
     get_query_lens_mismatch_unsupported_backend,
@@ -29,7 +32,10 @@ _PROFILE_REPLAYS = 5
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
-    from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
+    from vllm.v1.worker.gpu.cudagraph_utils import (
+        BatchExecutionDescriptor,
+        CudaGraphManager,
+    )
     from vllm.v1.worker.gpu.dp_utils import DPSyncState
     from vllm.v1.worker.gpu.input_batch import InputBatch
     from vllm.v1.worker.gpu.spec_decode.draft_early_exit import DraftEarlyExit
@@ -45,6 +51,21 @@ def resolve_adaptive_cudagraph_mode(
     if mode == CUDAGraphMode.FULL_DECODE_ONLY or not piecewise_capture_available:
         return CUDAGraphMode.FULL_DECODE_ONLY
     return CUDAGraphMode.FULL_AND_PIECEWISE
+
+
+def prefer_smaller_joint_graph(votes: np.ndarray) -> bool:
+    """Compare group throughput for two graphs with per-rank refill."""
+    graph_sizes = votes[:, :2]
+    if (
+        np.any(graph_sizes <= 0)
+        or np.any(graph_sizes != graph_sizes[0])
+        or not np.isfinite(votes).all()
+        or np.any(votes[:, 4:] <= 0)
+    ):
+        return False
+    output, smaller_output = votes[:, 2:4].sum(axis=0, dtype=np.float64)
+    time_ms, smaller_ms = votes[:, 4:].max(axis=0).astype(np.float64)
+    return bool(smaller_output * time_ms > output * smaller_ms)
 
 
 @triton.jit
@@ -302,6 +323,8 @@ class AdaptiveVerificationManager:
         max_total_logits: int,
         copy_admitted_drafts_to_host: bool = False,
         max_concurrent_batches: int = 2,
+        *,
+        joint_dp_graphs: bool = False,
     ):
         self.req_states = req_states
         self.num_speculative_steps = req_states.num_speculative_steps
@@ -317,6 +340,9 @@ class AdaptiveVerificationManager:
         self.cost_tables: tuple[np.ndarray, np.ndarray] | None = None
         # Largest cudagraph-captured token count; above it nothing pads.
         self._cudagraph_limit = 0
+        self.joint_dp_graphs = joint_dp_graphs
+        self._joint_graph_sizes: tuple[int, ...] = ()
+        self._joint_expected: np.ndarray | None = None
         self._batch_budget: tuple[np.ndarray, np.ndarray, int] | None = None
         max_num_reqs = req_states.max_num_reqs
         # Current per-slot confidences
@@ -420,6 +446,8 @@ class AdaptiveVerificationManager:
         timings to set_initial_cost_curves."""
         max_num_tokens = self.req_states.max_num_batched_tokens
         size = self._cudagraph_limit = capture_sizes[-1] if capture_sizes else 0
+        if self.joint_dp_graphs:
+            self._joint_graph_sizes = tuple(capture_sizes)
         # Also profile beyond the capture limit: real steps run there
         # (piecewise/eager) and linear extrapolation badly underestimates
         # them. These runs double as JIT warmup for the piecewise shapes.
@@ -567,6 +595,8 @@ class AdaptiveVerificationManager:
         num_tokens_to_estimated_accepted_tokens = np.concatenate(
             ([num_sampling_requests], num_sampling_requests + np.cumsum(scores))
         )
+        if self.joint_dp_graphs:
+            self._joint_expected = num_tokens_to_estimated_accepted_tokens
         costs = (
             draft_cost_ms[num_reqs]
             + verify_cost_ms[
@@ -593,6 +623,82 @@ class AdaptiveVerificationManager:
         self._batch_budget = (scheduled_drafts, num_non_draft_tokens, draft_budget)
         return num_non_draft_tokens_total + draft_budget
 
+    def maybe_shrink_dp_graph(
+        self,
+        cudagraph_manager: "CudaGraphManager | None",
+        batch_desc: "BatchExecutionDescriptor",
+        sync: "DPSyncState | None",
+        *,
+        dp_rank: int,
+        pure_decode: bool,
+        has_drafts: bool,
+        num_tokens: int,
+        num_reqs: int,
+    ) -> tuple["BatchExecutionDescriptor", "DPSyncState | None"]:
+        # Only rank-invariant state may bypass the extra collective. A local
+        # dummy batch or missing candidate contributes a veto instead.
+        if (
+            not self.joint_dp_graphs
+            or sync is None
+            or sync.eager
+            or sync.max_query_len is None
+            or sync.skip_drafts
+            or should_skip_dp_coordination()
+        ):
+            return batch_desc, sync
+
+        votes = np.zeros((sync.num_tokens_across_dp.numel(), 6), dtype=np.float32)
+        candidate = None
+        sizes = self._joint_graph_sizes
+        current = batch_desc.num_tokens
+        idx = bisect_left(sizes, current)
+        if (
+            pure_decode
+            and self.cost_tables is not None
+            and cudagraph_manager is not None
+            and batch_desc.cg_mode == CUDAGraphMode.FULL
+            and batch_desc.max_query_len is not None
+            and 0 < idx < len(sizes)
+            and sizes[idx] == current
+        ):
+            smaller = sizes[idx - 1]
+            candidate = cudagraph_manager.dispatch(
+                sync.num_reqs, smaller, None, 0, max_query_len=sync.max_query_len
+            )
+            if (
+                candidate.cg_mode == CUDAGraphMode.FULL
+                and candidate.max_query_len is not None
+                and candidate.num_tokens == smaller
+            ):
+                draft_cost, verify_cost = self.cost_tables
+                mandatory = num_tokens
+                expected = np.array([num_reqs], dtype=np.float64)
+                if has_drafts:
+                    assert self._batch_budget is not None
+                    assert self._joint_expected is not None
+                    mandatory = int(self._batch_budget[1].sum())
+                    expected = self._joint_expected
+                if mandatory <= smaller:
+                    votes[dp_rank] = (
+                        current,
+                        smaller,
+                        expected[min(current - mandatory, len(expected) - 1)],
+                        expected[min(smaller - mandatory, len(expected) - 1)],
+                        draft_cost[num_reqs] + verify_cost[current],
+                        draft_cost[num_reqs] + verify_cost[smaller],
+                    )
+        get_dp_group().cpu_all_reduce_(torch.from_numpy(votes))
+        if not prefer_smaller_joint_graph(votes):
+            return batch_desc, sync
+        assert candidate is not None
+        return candidate, replace(
+            sync,
+            uniform_token_count=None,
+            num_tokens_across_dp=torch.full_like(
+                sync.num_tokens_across_dp, candidate.num_tokens
+            ),
+        )
+
     def refill_draft_budget(
         self,
         batch_desc: "BatchExecutionDescriptor",
@@ -601,7 +707,7 @@ class AdaptiveVerificationManager:
         *,
         decode_graph_eligible: bool,
     ) -> int:
-        """Admit more scheduled drafts within a DP-synced varlen decode graph."""
+        """Fit scheduled drafts to the DP-synced varlen decode graph."""
         batch_budget = self._batch_budget
         if (
             batch_budget is None
@@ -609,7 +715,8 @@ class AdaptiveVerificationManager:
             or not decode_graph_eligible
             or batch_desc.cg_mode != CUDAGraphMode.FULL
             or batch_desc.max_query_len is None
-            or num_tokens >= batch_desc.num_tokens
+            or num_tokens == batch_desc.num_tokens
+            or (num_tokens > batch_desc.num_tokens and not self.joint_dp_graphs)
         ):
             return num_tokens
         drafts, non_drafts, budget = batch_budget
@@ -619,7 +726,8 @@ class AdaptiveVerificationManager:
             self._max_total_logits - len(drafts) * self.num_bonus_tokens,
             batch_desc.num_tokens - num_non_draft_tokens,
         )
-        if budget_limit > budget:
+        if budget_limit > budget or num_tokens > batch_desc.num_tokens:
+            assert budget_limit >= 0
             self._batch_budget = (drafts, non_drafts, budget_limit)
             budget = budget_limit
         return num_non_draft_tokens + budget
@@ -790,6 +898,7 @@ def maybe_create_adaptive_verification_manager(
             "speculative config, or use a backend that does."
         )
 
+    parallel = vllm_config.parallel_config
     return AdaptiveVerificationManager(
         req_states,
         query_start_loc,
@@ -797,4 +906,16 @@ def maybe_create_adaptive_verification_manager(
         max_total_logits=max_total_logits,
         copy_admitted_drafts_to_host=copy_admitted_drafts_to_host,
         max_concurrent_batches=vllm_config.max_concurrent_batches,
+        joint_dp_graphs=(
+            parallel.data_parallel_size > 1
+            and parallel.enable_expert_parallel
+            and parallel.tensor_parallel_size == parallel.pipeline_parallel_size == 1
+            and parallel.prefill_context_parallel_size
+            == parallel.decode_context_parallel_size
+            == 1
+            and not parallel.use_ubatching
+            and not parallel.enable_elastic_ep
+            and not parallel.enable_fault_tolerance
+            and vllm_config.lora_config is None
+        ),
     )

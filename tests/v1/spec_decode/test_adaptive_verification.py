@@ -12,9 +12,12 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 
 from vllm.config.compilation import CUDAGraphMode
+from vllm.config.parallel import ParallelConfig
 from vllm.distributed import parallel_state
 from vllm.v1.attention.backend import AttentionCGSupport, AttentionMetadataBuilder
 from vllm.v1.worker.gpu.async_utils import StepTimingSample
+from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
+from vllm.v1.worker.gpu.dp_utils import DPSyncState
 from vllm.v1.worker.gpu.spec_decode import adaptive_verification as adaptive_module
 from vllm.v1.worker.gpu.spec_decode import draft_early_exit as early_exit_module
 from vllm.v1.worker.gpu.spec_decode.adaptive_verification import (
@@ -23,6 +26,7 @@ from vllm.v1.worker.gpu.spec_decode.adaptive_verification import (
     assign_draft_token_budget,
     fill_undrafted,
     maybe_create_adaptive_verification_manager,
+    prefer_smaller_joint_graph,
     resolve_adaptive_cudagraph_mode,
 )
 
@@ -44,6 +48,7 @@ def make_manager(
     manager.num_bonus_tokens = 1
     manager._undrafted = None
     manager._early_exit = None
+    manager.joint_dp_graphs = False
     return manager
 
 
@@ -257,7 +262,9 @@ def test_manager_checks_target_varlen_cudagraph_bound(
             query_start_loc=object(),
             num_bonus_tokens=1,
             max_total_logits=1,
-            vllm_config=SimpleNamespace(max_concurrent_batches=2),
+            vllm_config=SimpleNamespace(
+                max_concurrent_batches=2, parallel_config=ParallelConfig()
+            ),
             target_layer_names={"target"},
             additional_attn_cg_support=additional,
         )
@@ -464,11 +471,42 @@ def test_undrafted_estimates_fold_the_oldest_step_drafted_positions() -> None:
     assert manager._stale_num_drafted[manager._stale_idx].np.tolist() == [1, 2]
 
 
+def test_joint_graph_choice_uses_group_rate_and_requires_agreement():
+    busy = [48, 40, 41, 40, 2.04, 2.00]
+    light = [48, 40, 38, 38, 2.04, 2.00]
+    assert prefer_smaller_joint_graph(np.array([busy, light]))
+    assert not prefer_smaller_joint_graph(np.array([busy, busy]))
+    assert not prefer_smaller_joint_graph(np.array([busy, np.zeros(6)]))
+    light[1] = 32
+    assert not prefer_smaller_joint_graph(np.array([busy, light]))
+
+
+def test_joint_graph_trim_happens_only_with_full_decode_graph():
+    manager = make_manager(np.ones((2, 2)), np.ones(7))
+    manager.joint_dp_graphs = True
+    draft_count = np.array([2, 2])
+    tokens = manager.get_num_tokens(draft_count + 1, draft_count, np.arange(2))
+    assert tokens == 6
+    eager = BatchExecutionDescriptor(CUDAGraphMode.NONE, 6, 2)
+    sync = DPSyncState(torch.tensor([6, 6]), None, None, True, 2)
+    assert (
+        manager.refill_draft_budget(eager, sync, tokens, decode_graph_eligible=True)
+        == 6
+    )
+    smaller = BatchExecutionDescriptor(CUDAGraphMode.FULL, 5, 2, max_query_len=3)
+    sync = DPSyncState(torch.tensor([5, 5]), None, 3, False, 2)
+    assert (
+        manager.refill_draft_budget(smaller, sync, tokens, decode_graph_eligible=True)
+        == 5
+    )
+
+
 def test_profiled_batches_seed_cost_curves_via_consumer(monkeypatch):
     manager = AdaptiveVerificationManager.__new__(AdaptiveVerificationManager)
     manager.req_states = SimpleNamespace(max_num_batched_tokens=4096, max_num_reqs=64)
     manager.num_speculative_steps = 7
     manager.num_bonus_tokens = 1
+    manager.joint_dp_graphs = False
     curves: dict[str, list[tuple[int, float]]] = {}
     monkeypatch.setattr(
         manager,

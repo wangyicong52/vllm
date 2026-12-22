@@ -2049,6 +2049,21 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             allow_skip_drafts=scheduler_output.skip_drafts,
         )
 
+        av = self.adaptive_verification
+        if av is not None and av.joint_dp_graphs:
+            batch_desc, dp_sync_state = av.maybe_shrink_dp_graph(
+                self.cudagraph_manager,
+                batch_desc,
+                dp_sync_state,
+                dp_rank=self.dp_rank,
+                pure_decode=batch_req_state is not None
+                and not batch_req_state.has_prefill,
+                has_drafts=batch_req_state is not None
+                and batch_req_state.num_draft_tokens_np is not None,
+                num_tokens=num_toks,
+                num_reqs=num_reqs,
+            )
+
         if batch_desc.num_tokens == 0:
             # All DP ranks have zero tokens to run.
             empty_output = self.kv_connector.no_forward(scheduler_output)
