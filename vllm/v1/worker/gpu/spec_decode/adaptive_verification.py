@@ -320,7 +320,8 @@ class AdaptiveVerificationManager:
         self.cost_tables: tuple[np.ndarray, np.ndarray] | None = None
         # Largest cudagraph-captured token count; above it nothing pads.
         self._cudagraph_limit = 0
-        self._prefer_smaller_dp_graphs = prefer_smaller_dp_graphs
+        self.prefer_smaller_dp_graphs = prefer_smaller_dp_graphs
+        self.dp_graph_vote: int | None = None
         self._dp_graph_sizes: tuple[int, ...] = ()
         self._batch_budget: tuple[np.ndarray, np.ndarray, int] | None = None
         max_num_reqs = req_states.max_num_reqs
@@ -425,7 +426,7 @@ class AdaptiveVerificationManager:
         timings to set_initial_cost_curves."""
         max_num_tokens = self.req_states.max_num_batched_tokens
         size = self._cudagraph_limit = capture_sizes[-1] if capture_sizes else 0
-        if self._prefer_smaller_dp_graphs:
+        if self.prefer_smaller_dp_graphs:
             self._dp_graph_sizes = tuple(capture_sizes)
         # Also profile beyond the capture limit: real steps run there
         # (piecewise/eager) and linear extrapolation badly underestimates
@@ -584,6 +585,7 @@ class AdaptiveVerificationManager:
         )
         tokens_per_ms = num_tokens_to_estimated_accepted_tokens / costs
         draft_budget = int(np.argmax(tokens_per_ms))
+        self.dp_graph_vote = None
         graph_sizes = self._dp_graph_sizes
         if graph_sizes:
             graph_idx = bisect_left(
@@ -607,7 +609,7 @@ class AdaptiveVerificationManager:
                         >= self.req_states.prefill_len.np[slots]
                     )
                 ):
-                    draft_budget = smaller_budget
+                    self.dp_graph_vote = smaller_size
         # For draft early exit: drafting one more position costs draft_cost_ms / k
         # (drafting time taken as linear in positions); it pays off if it adds at
         # least that much time's worth of tokens at this step's expected rate.
@@ -632,7 +634,7 @@ class AdaptiveVerificationManager:
         *,
         decode_graph_eligible: bool,
     ) -> int:
-        """Admit more scheduled drafts within a DP-synced varlen decode graph."""
+        """Fit scheduled drafts to the DP-synced varlen decode graph."""
         batch_budget = self._batch_budget
         if (
             batch_budget is None
@@ -640,7 +642,10 @@ class AdaptiveVerificationManager:
             or not decode_graph_eligible
             or batch_desc.cg_mode != CUDAGraphMode.FULL
             or batch_desc.max_query_len is None
-            or num_tokens >= batch_desc.num_tokens
+            or num_tokens == batch_desc.num_tokens
+            or (
+                num_tokens > batch_desc.num_tokens and not self.prefer_smaller_dp_graphs
+            )
         ):
             return num_tokens
         drafts, non_drafts, budget = batch_budget
@@ -650,7 +655,8 @@ class AdaptiveVerificationManager:
             self._max_total_logits - len(drafts) * self.num_bonus_tokens,
             batch_desc.num_tokens - num_non_draft_tokens,
         )
-        if budget_limit > budget:
+        if budget_limit > budget or num_tokens > batch_desc.num_tokens:
+            assert budget_limit >= 0
             self._batch_budget = (drafts, non_drafts, budget_limit)
             budget = budget_limit
         return num_non_draft_tokens + budget
@@ -832,8 +838,13 @@ def maybe_create_adaptive_verification_manager(
         prefer_smaller_dp_graphs=(
             parallel.data_parallel_size > 1
             and parallel.enable_expert_parallel
-            and parallel.prefill_context_parallel_size == 1
+            and parallel.tensor_parallel_size == parallel.pipeline_parallel_size == 1
+            and parallel.prefill_context_parallel_size
+            == parallel.decode_context_parallel_size
+            == 1
             and not parallel.use_ubatching
+            and not parallel.enable_elastic_ep
+            and not parallel.enable_fault_tolerance
             and vllm_config.lora_config is None
         ),
     )

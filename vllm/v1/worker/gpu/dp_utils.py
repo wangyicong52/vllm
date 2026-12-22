@@ -60,13 +60,19 @@ def sync_cudagraph_and_dp_padding(
     allow_ubatching: bool = False,
     uniform_decode: bool = False,
     allow_skip_drafts: bool = False,
+    adaptive_verification_vote: int | None = None,
 ) -> tuple[BatchExecutionDescriptor, DPSyncState | None]:
     """Coordinates the batch descriptor and DP padding across all ranks.
 
     Returns (synced_batch_desc, sync). `sync` is None when no rank has work.
     """
     assert dp_size > 1, "DP size must be greater than 1"
-    tensor = torch.zeros(7, dp_size, dtype=torch.int32, device="cpu")
+    tensor = torch.zeros(
+        7 + (adaptive_verification_vote is not None),
+        dp_size,
+        dtype=torch.int32,
+        device="cpu",
+    )
     tensor[0][dp_rank] = num_tokens
     tensor[1][dp_rank] = desired_batch_desc.cg_mode.value
     tensor[2][dp_rank] = uniform_token_count or 0  # (0 means None)
@@ -74,7 +80,10 @@ def sync_cudagraph_and_dp_padding(
     tensor[4][dp_rank] = int(allow_ubatching)
     tensor[5][dp_rank] = num_reqs
     tensor[6][dp_rank] = int(allow_skip_drafts)
-    if should_skip_dp_coordination():
+    if adaptive_verification_vote is not None:
+        tensor[7][dp_rank] = adaptive_verification_vote
+    skip_coordination = should_skip_dp_coordination()
+    if skip_coordination:
         tensor[:] = tensor[:, dp_rank, None].clone()
     else:
         get_dp_group().cpu_all_reduce_(tensor)
@@ -199,6 +208,29 @@ def sync_cudagraph_and_dp_padding(
             num_active_loras=num_active_loras,
             max_query_len=synced_max_query_len,
         )
+        if (
+            adaptive_verification_vote is not None
+            and not skip_coordination
+            and synced_desc.cg_mode == CUDAGraphMode.FULL
+            and synced_desc.max_query_len is not None
+            and bool(torch.all(tensor[7] > 0))
+        ):
+            smaller_vote = int(tensor[7].max())
+            if smaller_vote < synced_desc.num_tokens:
+                smaller_desc = cudagraph_manager.dispatch(
+                    synced_num_reqs,
+                    smaller_vote,
+                    None,
+                    num_active_loras=num_active_loras,
+                    max_query_len=synced_max_query_len,
+                )
+                if (
+                    smaller_desc.cg_mode == CUDAGraphMode.FULL
+                    and smaller_desc.max_query_len is not None
+                    and smaller_desc.num_tokens < synced_desc.num_tokens
+                ):
+                    synced_desc = smaller_desc
+                    synced_uniform_token_count = None
         if synced_desc.cg_mode != CUDAGraphMode.NONE:
             num_tokens_across_dp_full[:] = synced_desc.num_tokens
             return synced_desc, DPSyncState(
@@ -244,6 +276,7 @@ def dispatch_cg_and_sync_dp(
     uniform_decode: bool = False,
     allow_skip_drafts: bool = False,
     dp_sync_state: DPSyncState | None = None,
+    adaptive_verification_vote: int | None = None,
 ) -> tuple[BatchExecutionDescriptor, DPSyncState | None]:
     """Pick a cudagraph descriptor for this batch, agreeing it across DP ranks.
 
@@ -284,6 +317,9 @@ def dispatch_cg_and_sync_dp(
             same `uniform_token_count`; `num_reqs` may differ, as neither
             depends on it. Passing a sync from a different batch is a caller
             error and trips an assert.
+        adaptive_verification_vote: Alternative token count for this rank.
+            Zero vetoes the alternative for this step. This field must be
+            present on every rank together, and is only used for target dispatch.
 
     Returns:
         (batch_desc, sync), where `sync` is this batch's agreement for a later
@@ -366,4 +402,5 @@ def dispatch_cg_and_sync_dp(
         allow_ubatching=allow_ubatching,
         uniform_decode=uniform_decode,
         allow_skip_drafts=allow_skip_drafts,
+        adaptive_verification_vote=adaptive_verification_vote,
     )

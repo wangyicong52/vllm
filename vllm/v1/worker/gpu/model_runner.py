@@ -2031,6 +2031,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # cross-attention cache with dynamic encoder outputs.
             skip_compiled = True
 
+        av_vote = None
+        av = self.adaptive_verification
+        if av is not None and av.prefer_smaller_dp_graphs:
+            av_vote = 0
+            if batch_req_state is not None and not batch_req_state.has_prefill:
+                av_vote = num_toks
+                if batch_req_state.num_draft_tokens_np is not None:
+                    av_vote = av.dp_graph_vote or num_toks
+
         batch_desc, dp_sync_state = dispatch_cg_and_sync_dp(
             self.cudagraph_manager,
             num_reqs,
@@ -2047,6 +2056,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             ),
             uniform_decode=uniform_tok_count == self.decode_query_len,
             allow_skip_drafts=scheduler_output.skip_drafts,
+            adaptive_verification_vote=av_vote,
         )
 
         if batch_desc.num_tokens == 0:

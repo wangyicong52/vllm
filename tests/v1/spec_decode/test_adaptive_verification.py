@@ -46,6 +46,7 @@ def make_manager(
     manager.cost_tables = (np.zeros(num_reqs + 1), verify_cost_ms)
     manager._max_total_logits = 1 << 30
     manager._dp_graph_sizes = ()
+    manager.prefer_smaller_dp_graphs = False
     manager.num_bonus_tokens = 1
     manager._undrafted = None
     manager._early_exit = None
@@ -498,7 +499,22 @@ def test_dp_vote_prefers_smaller_efficient_graph_and_allows_refill():
 
     list(manager.batches_to_profile([40, 48]))
     vote = manager.get_num_tokens(drafts + 1, drafts, slots[:10])
-    assert vote == 40
+    assert vote == 41
+    assert manager.dp_graph_vote == 40
+    smaller = BatchExecutionDescriptor(CUDAGraphMode.FULL, 40, 11, max_query_len=6)
+    sync = DPSyncState(torch.tensor([40, 40]), None, 6, False, 11)
+    assert (
+        manager.refill_draft_budget(smaller, sync, vote, decode_graph_eligible=True)
+        == 40
+    )
+
+    vote = manager.get_num_tokens(drafts + 1, drafts, slots[:10])
+    eager = BatchExecutionDescriptor(CUDAGraphMode.NONE, 41, 10)
+    sync = DPSyncState(torch.tensor([41, 38]), None, None, True, 11)
+    assert (
+        manager.refill_draft_budget(eager, sync, vote, decode_graph_eligible=True) == 41
+    )
+
     desc = BatchExecutionDescriptor(CUDAGraphMode.FULL, 48, 11, max_query_len=6)
     sync = DPSyncState(torch.tensor([48, 48]), None, 6, False, 11)
     assert (
@@ -508,6 +524,7 @@ def test_dp_vote_prefers_smaller_efficient_graph_and_allows_refill():
     # Keep the larger graph when the extra drafts repay the larger forward.
     drafts[:3] = 4
     assert manager.get_num_tokens(drafts + 1, drafts, slots[:10]) == 43
+    assert manager.dp_graph_vote is None
     drafts[:] = 4
     assert manager.get_num_tokens(drafts + 1, drafts, slots[:10]) == 50
 
@@ -515,6 +532,7 @@ def test_dp_vote_prefers_smaller_efficient_graph_and_allows_refill():
     drafts[:] = [4] * 4 + [3] * 5 + [0]
     slots[9] = slots[-1]
     assert manager.get_num_tokens(drafts + 1, drafts, slots[:10]) == 41
+    assert manager.dp_graph_vote is None
 
 
 def test_profiled_batches_seed_cost_curves_via_consumer(monkeypatch):
@@ -522,7 +540,7 @@ def test_profiled_batches_seed_cost_curves_via_consumer(monkeypatch):
     manager.req_states = SimpleNamespace(max_num_batched_tokens=4096, max_num_reqs=64)
     manager.num_speculative_steps = 7
     manager.num_bonus_tokens = 1
-    manager._prefer_smaller_dp_graphs = False
+    manager.prefer_smaller_dp_graphs = False
     curves: dict[str, list[tuple[int, float]]] = {}
     monkeypatch.setattr(
         manager,
